@@ -40,20 +40,69 @@ pub struct ConnectParams {
     pub password: Option<String>,
     /// 私钥路径；与 password 二选一
     pub key_path: Option<String>,
+    /// known_hosts 文件；None 表示关闭主机密钥校验（仅开发用）
+    pub known_hosts: Option<std::path::PathBuf>,
 }
 
-struct Client;
+/// SSH 连接处理器。持有 known_hosts 信息做 TOFU（首次信任、变化拒绝）。
+struct Client {
+    known_hosts: Option<std::path::PathBuf>,
+    host: String,
+    port: u16,
+}
 
 impl client::Handler for Client {
     type Error = russh::Error;
 
-    /// 生产环境必须比对 known_hosts，这里先接受所有密钥。
-    ///
-    /// shortcut: 不做主机密钥校验，MITM 风险；接 known_hosts 前不要用于生产。
+    /// 主机密钥 TOFU（Trust On First Use）：
+    /// - 首次见到该 host:port 的密钥 → 记入 known_hosts，接受
+    /// - 已记录且一致 → 接受
+    /// - 已记录但不一致（密钥变化，可能 MITM）→ 拒绝并告警
     async fn check_server_key(
         &mut self,
-        _key: &PublicKeyOrCertificate,
+        key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        let Some(path) = &self.known_hosts else {
+            return Ok(true); // 未启用校验（仅开发）
+        };
+        use russh::keys::PublicKeyBase64;
+        let fp = key.public_key().public_key_base64();
+        let marker = format!("[{}]:{} ", self.host, self.port);
+        let line = format!("{marker}{fp}");
+        let existing = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(_) => String::new(),
+        };
+        if existing.lines().any(|l| l == line) {
+            return Ok(true); // 一致，通过
+        }
+        let same_host_other_key = existing
+            .lines()
+            .any(|l| l.starts_with(&marker) && l != line);
+        if same_host_other_key {
+            // 密钥变了：拒绝，防中间人
+            log::error!(
+                "[安全] 主机 {}:{} 的密钥已变化，已拒绝连接（known_hosts: {}）。\
+                 若确认为重装系统，请删除该行后重试。",
+                self.host,
+                self.port,
+                path.display()
+            );
+            return Ok(false);
+        }
+        // 首次：TOFU 记录（先确保目录存在）
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut s = existing;
+        if !s.is_empty() && !s.ends_with('\n') {
+            s.push('\n');
+        }
+        s.push_str(&line);
+        s.push('\n');
+        if let Err(e) = std::fs::write(path, s) {
+            log::warn!("写入 known_hosts 失败: {e}");
+        }
         Ok(true)
     }
 }
@@ -74,7 +123,12 @@ pub async fn spawn(
     let cfg = Arc::new(cfg);
 
     let addr = format!("{}:{}", params.host, params.port);
-    let mut handle = client::connect(cfg, addr.as_str(), Client)
+    let client = Client {
+        known_hosts: params.known_hosts.clone(),
+        host: params.host.clone(),
+        port: params.port,
+    };
+    let mut handle = client::connect(cfg, addr.as_str(), client)
         .await
         .with_context(|| format!("连接 {addr} 失败"))?;
 

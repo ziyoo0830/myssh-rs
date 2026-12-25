@@ -92,6 +92,12 @@ impl GlyphCache {
         me.cell_height = metrics.line_height.round().max(1.0) as u32;
         // ascent = 行高 - descent（descent 在 crossfont 里是负值）
         me.ascent = (me.cell_height as f64 + metrics.descent as f64).round() as u32;
+        // crossfont 的 FreeType metrics() 对部分字体返回 line_height=0/descent=0，
+        // 导致 cell_height=1、ascent=1，字符整体上移被裁。用 'M' 字形实测高度兜底。
+        if me.cell_height <= 1 && slot.height > 1 {
+            me.cell_height = slot.height as u32 + 2; // +2 给升部/降部留余量
+            me.ascent = (slot.top + 1).max(1) as u32; // 基线到单元格顶部
+        }
 
         if me.cell_width == 0 || me.cell_height == 0 {
             anyhow::bail!(

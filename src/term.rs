@@ -6,7 +6,8 @@
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
-use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
 
 /// 一屏的大小。alacritty 的 Term 需要 Dimensions 实现。
@@ -44,6 +45,9 @@ pub struct Terminal {
     term: Term<VoidListener>,
     processor: Processor,
     size: Size,
+    /// 文本选区（屏幕坐标 col,row）：start_col,start_row,end_col,end_row。
+    /// 鼠标拖选时记录，Ctrl+C 复制后清除。滚动时清除（简化，不跟随内容）。
+    selection: Option<(usize, usize, usize, usize)>,
 }
 
 /// 默认 16 色板（xterm 配色）。
@@ -81,6 +85,7 @@ impl Terminal {
             term,
             processor: Processor::new(),
             size,
+            selection: None,
         }
     }
 
@@ -109,7 +114,8 @@ impl Terminal {
         let offset = grid.display_offset();
 
         for row in 0..self.size.rows {
-            // 行号从底部往上算，再加滚动偏移
+            // alacritty 的行号自底向上：0 是光标行，屏幕最上面一行是 rows-1。
+            // 所以屏幕行 row 对应 Line(rows-1-row)，再减去滚动的向上偏移。
             let line = Line(row as i32) - (offset as i32);
             for col in 0..self.size.cols {
                 let point = Point::new(line, Column(col));
@@ -136,10 +142,11 @@ impl Terminal {
         let grid = self.term.grid();
         let point = grid.cursor.point;
         // 光标在滚动区外时不可见
-        let row = point.line.0;
-        if row < 0 || row as usize >= self.size.rows {
+        let line = point.line.0;
+        if line < 0 || line as usize >= self.size.rows {
             return None;
         }
+        let row = line as usize;
         let visible = self.term.mode().contains(
             alacritty_terminal::term::TermMode::SHOW_CURSOR,
         );
@@ -153,6 +160,137 @@ impl Terminal {
     pub fn scroll(&mut self, lines: i32) {
         use alacritty_terminal::grid::Scroll;
         self.term.scroll_display(Scroll::Delta(lines));
+        // 滚动后选区的内容位置变了，简化：清除选区
+        self.selection = None;
+    }
+
+    /// 设置文本选区（屏幕坐标，两端点任意顺序）。
+    pub fn set_selection(&mut self, c1: usize, r1: usize, c2: usize, r2: usize) {
+        // 规整成 start<=end
+        let (sc, sr) = if (r1, c1) <= (r2, c2) { (c1, r1) } else { (c2, r2) };
+        let (ec, er) = if (r1, c1) <= (r2, c2) { (c2, r2) } else { (c1, r1) };
+        self.selection = Some((sc, sr, ec, er));
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    pub fn selection(&self) -> Option<(usize, usize, usize, usize)> {
+        self.selection
+    }
+
+    /// 提取选区文本（屏幕坐标 → grid，行间 \n）。
+    /// 行尾补的空格去掉（对齐 myssh-wails 的清理规则），宽字符第二格跳过。
+    pub fn selection_text(&self) -> Option<String> {
+        let (sc, sr, ec, er) = self.selection?;
+        let grid = self.term.grid();
+        let offset = grid.display_offset();
+        let mut lines: Vec<String> = Vec::new();
+        for row in sr..=er.min(self.size.rows.saturating_sub(1)) {
+            let line = Line(row as i32) - (offset as i32);
+            // 防御：滚动偏移导致 line 出界时跳过（正常无滚动 offset=0 不会发生）
+            if line.0 < 0 || line.0 >= self.size.rows as i32 {
+                continue;
+            }
+            let (c0, c1) = if row == sr && row == er {
+                (sc, ec)
+            } else if row == sr {
+                (sc, self.size.cols.saturating_sub(1))
+            } else if row == er {
+                (0, ec)
+            } else {
+                (0, self.size.cols.saturating_sub(1))
+            };
+            let mut s = String::new();
+            for col in c0..=c1.min(self.size.cols.saturating_sub(1)) {
+                let cell = &grid[Point::new(line, Column(col))];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                s.push(cell.c);
+            }
+            lines.push(s.trim_end().to_string());
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
+        }
+    }
+
+    /// 粘贴用的字节。shell 开了 bracketed paste 时包起来：
+    /// 这样多行内容不会在粘贴瞬间被逐行当命令执行。
+    pub fn paste_bytes(&self, text: &str) -> Vec<u8> {
+        if self.term.mode().contains(TermMode::BRACKETED_PASTE) {
+            format!("\x1b[200~{text}\x1b[201~").into_bytes()
+        } else {
+            text.as_bytes().to_vec()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl Terminal {
+        /// 测试用：按屏幕行 dump 文本（row 0 = 屏幕顶部）。
+        fn screen_rows(&self) -> Vec<String> {
+            let cs = self.cells();
+            (0..self.rows())
+                .map(|r| {
+                    cs.iter()
+                        .filter(|c| c.row == r)
+                        .map(|c| c.ch)
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect()
+        }
+    }
+
+    /// Line(0) 是屏幕顶部：hello 在 row 0、world 在 row 1。
+    #[test]
+    fn selection_text_roundtrip() {
+        let mut t = Terminal::new(20, 5);
+        t.feed(b"hello\r\nworld\r\n");
+        let rows = t.screen_rows();
+        assert_eq!(rows.get(0).map(String::as_str), Some("hello"));
+        assert_eq!(rows.get(1).map(String::as_str), Some("world"));
+        t.set_selection(0, 0, 4, 1);
+        assert_eq!(t.selection_text().as_deref(), Some("hello\nworld"));
+    }
+
+    /// 反向拖选（终点在起点上方）应规整成正序。
+    #[test]
+    fn selection_normalizes_reverse_drag() {
+        let mut t = Terminal::new(20, 5);
+        t.feed(b"hello\r\nworld\r\n");
+        t.set_selection(4, 1, 0, 0);
+        assert_eq!(t.selection_text().as_deref(), Some("hello\nworld"));
+    }
+
+    /// 全空选区抽不出内容，应返回 None 而不是一串空白。
+    #[test]
+    fn blank_selection_is_none() {
+        let mut t = Terminal::new(20, 5);
+        t.feed(b"\r\n\r\n\r\n");
+        t.set_selection(0, 0, 19, 1);
+        assert_eq!(t.selection_text(), None);
+    }
+
+    /// 行尾补齐的空格不该被复制出去。
+    #[test]
+    fn trailing_spaces_trimmed() {
+        let mut t = Terminal::new(20, 5);
+        t.feed(b"ab\r\n");
+        t.set_selection(0, 0, 19, 0);
+        assert_eq!(t.selection_text().as_deref(), Some("ab"));
     }
 }
 

@@ -36,6 +36,13 @@ struct App {
     modifiers: ModifiersState,
     /// 有脏标记才重绘，空闲时不烧 CPU
     dirty: bool,
+    /// 鼠标拖选：按下左键时记起点（屏幕 cell 坐标），拖动中更新终点。
+    mouse_anchor: Option<(usize, usize)>,
+    mouse_down: bool,
+    /// 最近一次鼠标位置（物理像素），MouseInput 时没有位置，用它换算 cell。
+    last_cursor_pos: (f64, f64),
+    /// 剪贴板（初始化失败则 None，如无显示服务器）。
+    clipboard: Option<arboard::Clipboard>,
 }
 
 impl App {
@@ -54,6 +61,10 @@ impl App {
             runtime,
             modifiers: ModifiersState::empty(),
             dirty: true,
+            mouse_anchor: None,
+            mouse_down: false,
+            last_cursor_pos: (0.0, 0.0),
+            clipboard: arboard::Clipboard::new().ok(),
         })
     }
 
@@ -99,6 +110,67 @@ impl App {
             let _ = tx.send(ssh::Cmd::Data(bytes));
         }
     }
+
+    /// 处理剪贴板快捷键。返回 true 表示已处理（不再发给终端）。
+    fn handle_clipboard_shortcut(&mut self, event: &winit::event::KeyEvent) -> bool {
+        let ctrl = self.modifiers.control_key();
+        let shift = self.modifiers.shift_key();
+        if !ctrl {
+            return false;
+        }
+        let is_c = matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("c"));
+        let is_v = matches!(&event.logical_key, Key::Character(v) if v.eq_ignore_ascii_case("v"));
+        match (is_c, is_v) {
+            (true, _) if !shift => {
+                // Ctrl+C：有选区 → 复制；无选区 → 返回 false 让 key_to_bytes 发 ^C
+                if self.terminal.selection().is_some() {
+                    self.copy_selection();
+                    true
+                } else {
+                    false
+                }
+            }
+            (true, _) => {
+                // Ctrl+Shift+C：强制复制（有选区）
+                if self.terminal.selection().is_some() {
+                    self.copy_selection();
+                }
+                true
+            }
+            (_, true) => {
+                // Ctrl+V / Ctrl+Shift+V：粘贴文字（文件上传留阶段 3）
+                self.paste_text();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn copy_selection(&mut self) {
+        if let Some(text) = self.terminal.selection_text() {
+            if let Some(clip) = self.clipboard.as_mut() {
+                if let Err(e) = clip.set_text(text) {
+                    log::warn!("写剪贴板失败: {e}");
+                }
+            }
+            self.terminal.clear_selection();
+            self.dirty = true;
+        }
+    }
+
+    fn paste_text(&mut self) {
+        let text = match self.clipboard.as_mut().map(|c| c.get_text()) {
+            Some(Ok(t)) => t,
+            _ => return,
+        };
+        if text.is_empty() {
+            return;
+        }
+        // 多行粘贴不弹确认框（阶段 1 简化，myssh-wails 有多行确认，留阶段 3）。
+        // 开了 bracketed paste 的 shell 会把它当一段文本，不会逐行执行。
+        let bytes = self.terminal.paste_bytes(&text);
+        self.send_key(bytes);
+    }
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -118,17 +190,48 @@ impl ApplicationHandler<UserEvent> for App {
             }
         };
 
-        // 字体：优先等宽字体，找不到 crossfont 会回落到系统默认
-        let family = std::env::var("MYSSH_FONT").unwrap_or_else(|_| "monospace".to_string());
+        // 字体：优先等宽字体。crossfont 的字体族名必须真实存在（Windows 上
+        // "monospace" 不是真实族名会报 not found），按平台列候选依次尝试。
         let size: f32 = std::env::var("MYSSH_FONT_SIZE")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(14.0);
 
-        let renderer = match Renderer::new(window.clone(), &family, size) {
-            Ok(r) => r,
-            Err(e) => {
-                log::error!("渲染器初始化失败: {e:#}");
+        // 依次尝试候选字体，第一个加载成功就用它（用户指定字体时不回退）
+        let candidates: Vec<String> = match std::env::var("MYSSH_FONT") {
+            Ok(f) => vec![f],
+            Err(_) if cfg!(windows) => vec![
+                "Consolas".into(),
+                "Cascadia Mono".into(),
+                "Lucida Console".into(),
+                "Courier New".into(),
+            ],
+            Err(_) => vec![
+                "DejaVu Sans Mono".into(),
+                "Liberation Mono".into(),
+                "Noto Sans Mono".into(),
+                "monospace".into(),
+            ],
+        };
+        let mut last_err = None;
+        let mut renderer_opt = None;
+        for fam in &candidates {
+            match Renderer::new(window.clone(), fam, size) {
+                Ok(r) => {
+                    log::info!("字体: {fam}");
+                    renderer_opt = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    log::warn!("字体 {fam} 加载失败: {e:#}");
+                    last_err = Some(e);
+                }
+            }
+        }
+        let renderer = match renderer_opt {
+            Some(r) => r,
+            None => {
+                log::error!("所有候选字体都加载失败: {:#}", last_err.map(|e| e.to_string()).unwrap_or_default());
                 event_loop.exit();
                 return;
             }
@@ -143,6 +246,7 @@ impl ApplicationHandler<UserEvent> for App {
             user: self.params.user.clone(),
             password: self.params.password.clone(),
             key_path: self.params.key_path.clone(),
+            known_hosts: self.params.known_hosts.clone(),
         };
         let handle = self.runtime.handle().clone();
         let connect_result = self
@@ -197,6 +301,11 @@ impl ApplicationHandler<UserEvent> for App {
                 if event.state != ElementState::Pressed {
                     return;
                 }
+                // 剪贴板快捷键：Ctrl+C 有选区时复制（无选区时发 ^C 中断）
+                // Ctrl+V 粘贴，Ctrl+Shift+C 强制复制，Ctrl+Shift+V 只粘文字。
+                if self.handle_clipboard_shortcut(&event) {
+                    return;
+                }
                 let bytes = key_to_bytes(&event, self.modifiers);
                 if !bytes.is_empty() {
                     self.send_key(bytes);
@@ -212,9 +321,54 @@ impl ApplicationHandler<UserEvent> for App {
                     self.dirty = true;
                 }
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.last_cursor_pos = (position.x, position.y);
+                if self.mouse_down {
+                    // 拖动中：更新选区终点（像素 → cell 坐标）
+                    if let Some((cw, ch)) = self.renderer.as_ref().map(|r| r.cell_size()) {
+                        let (cw, ch) = (cw.max(1), ch.max(1));
+                        let col = (position.x as usize) / cw as usize;
+                        let row = (position.y as usize) / ch as usize;
+                        if let Some((ac, ar)) = self.mouse_anchor {
+                            self.terminal.set_selection(ac, ar, col, row);
+                            self.dirty = true;
+                        }
+                    }
+                }
+            }
             WindowEvent::MouseInput { state, button, .. } => {
-                // 中键粘贴留给后续版本
-                let _ = (state, button);
+                // 左键：按下设选区起点，拖动中更新，松开保留选区
+                if button == winit::event::MouseButton::Left {
+                    match state {
+                        ElementState::Pressed => {
+                            if let Some((cw, ch)) = self.renderer.as_ref().map(|r| r.cell_size()) {
+                                let (cw, ch) = (cw.max(1), ch.max(1));
+                                // 用缓存的最新光标位置；CursorMoved 事件先到
+                                //（这里用物理坐标换算，若 CursorMoved 未触发则取 0,0）
+                                // 简化：用上一次 CursorMoved 的位置存到 self 里
+                                let pos = self.last_cursor_pos;
+                                let col = (pos.0 as usize) / cw as usize;
+                                let row = (pos.1 as usize) / ch as usize;
+                                self.mouse_anchor = Some((col, row));
+                                self.mouse_down = true;
+                                self.terminal.clear_selection();
+                                self.dirty = true;
+                            }
+                        }
+                        ElementState::Released => {
+                            self.mouse_down = false;
+                            // 保留选区，Ctrl+C 可复制
+                        }
+                    }
+                } else if button == winit::event::MouseButton::Middle
+                    && state == ElementState::Released
+                {
+                    // 中键粘贴（X11 习惯）：有选区先复制选区再粘，否则粘剪贴板
+                    if self.terminal.selection().is_some() {
+                        self.copy_selection();
+                    }
+                    self.paste_text();
+                }
             }
             WindowEvent::RedrawRequested => {
                 self.handle_ssh_events();
@@ -222,7 +376,8 @@ impl ApplicationHandler<UserEvent> for App {
                     if let Some(r) = self.renderer.as_mut() {
                         let cells = self.terminal.cells();
                         let cursor = self.terminal.cursor();
-                        if let Err(e) = r.draw(&cells, cursor) {
+                        let selection = self.terminal.selection();
+                        if let Err(e) = r.draw(&cells, cursor, selection) {
                             log::error!("绘制失败: {e}");
                         }
                     }
@@ -305,10 +460,9 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     // 参数：myssh-rs <user>@<host> [-p port] [-i key] [-W password]
+    // 无参数时连本机，让双击 exe 至少能出窗口（连接失败会画在窗口里，不闪退）。
     let mut args = std::env::args().skip(1);
-    let target = args
-        .next()
-        .context("用法：myssh-rs <user>@<host> [-p 端口] [-i 私钥路径] [-W 密码]")?;
+    let target = args.next().unwrap_or_else(|| "root@127.0.0.1".to_string());
     let (user, host) = target
         .split_once('@')
         .map(|(u, h)| (u.to_string(), h.to_string()))
@@ -332,6 +486,13 @@ fn main() -> Result<()> {
         user,
         password,
         key_path,
+        // 默认启用主机密钥 TOFU，存到用户目录（Windows 上是 %APPDATA%/myssh-rs）。
+        // 设 MYSSH_NO_KNOWN_HOSTS=1 可关闭（仅开发用）。
+        known_hosts: if std::env::var("MYSSH_NO_KNOWN_HOSTS").is_ok() {
+            None
+        } else {
+            default_known_hosts()
+        },
     };
 
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
@@ -340,4 +501,18 @@ fn main() -> Result<()> {
     let mut app = App::new(params)?;
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+/// known_hosts 默认路径：Linux 用 $XDG_DATA_HOME/myssh-rs/known_hosts，
+/// Windows 用 %APPDATA%/myssh-rs/known_hosts（不污染系统 ~/.ssh/known_hosts）。
+fn default_known_hosts() -> Option<std::path::PathBuf> {
+    let base = if cfg!(target_os = "windows") {
+        std::env::var("APPDATA").ok().map(std::path::PathBuf::from)
+    } else {
+        std::env::var("XDG_DATA_HOME")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var("HOME").ok().map(|h| std::path::PathBuf::from(h).join(".local/share")))
+    }?;
+    Some(base.join("myssh-rs").join("known_hosts"))
 }

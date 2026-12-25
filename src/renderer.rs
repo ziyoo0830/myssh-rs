@@ -14,7 +14,7 @@ use crate::font::{GlyphCache, GlyphSlot};
 use crate::term::{DrawCell, DEFAULT_BG};
 use alacritty_terminal::vte::ansi::Rgb;
 use anyhow::Result;
-use pixels::{Pixels, SurfaceTexture};
+use pixels::{Pixels, PixelsBuilder, SurfaceTexture};
 use std::sync::Arc;
 use winit::dpi::PhysicalSize;
 use winit::window::Window;
@@ -34,7 +34,23 @@ impl Renderer {
         let width = width.max(1);
         let height = height.max(1);
 
-        let pixels = Pixels::new(width, height, SurfaceTexture::new(width, height, window))?;
+        // 优先硬件适配器；无 GPU（RDP/VM/老显卡）时 build 失败，
+        // 回落到软件适配器（Windows WARP / Linux lavapipe），否则直接闪退无界面。
+        let surface = SurfaceTexture::new(width, height, window.clone());
+        let pixels = match PixelsBuilder::new(width, height, surface).build() {
+            Ok(p) => p,
+            Err(_) => PixelsBuilder::new(
+                width,
+                height,
+                SurfaceTexture::new(width, height, window.clone()),
+            )
+            .request_adapter_options(pixels::wgpu::RequestAdapterOptions {
+                power_preference: pixels::wgpu::PowerPreference::default(),
+                force_fallback_adapter: true,
+                compatible_surface: None,
+            })
+            .build()?,
+        };
         let glyphs = GlyphCache::new(font_family, font_size)?;
 
         Ok(Self {
@@ -69,7 +85,12 @@ impl Renderer {
     }
 
     /// 把一屏格子画进 framebuffer 并提交。
-    pub fn draw(&mut self, cells: &[DrawCell], cursor: Option<(usize, usize, bool)>) -> Result<()> {
+    pub fn draw(
+        &mut self,
+        cells: &[DrawCell],
+        cursor: Option<(usize, usize, bool)>,
+        selection: Option<(usize, usize, usize, usize)>,
+    ) -> Result<()> {
         let (cw, ch) = self.cell_size();
         let (cw, ch) = (cw.max(1), ch.max(1));
 
@@ -82,6 +103,26 @@ impl Renderer {
             px[3] = 255;
         }
 
+        // 跨行选区：首行从起点到行尾、末行从行首到终点、中间行整行
+        let selected = |col: usize, row: usize| -> bool {
+            let Some((sc, sr, ec, er)) = selection else {
+                return false;
+            };
+            if row < sr || row > er {
+                return false;
+            }
+            let (c0, c1) = if sr == er {
+                (sc, ec)
+            } else if row == sr {
+                (sc, usize::MAX)
+            } else if row == er {
+                (0, ec)
+            } else {
+                (0, usize::MAX)
+            };
+            (c0..=c1).contains(&col)
+        };
+
         for cell in cells {
             let x0 = (cell.col as u32) * cw;
             let y0 = (cell.row as u32) * ch;
@@ -89,15 +130,22 @@ impl Renderer {
                 continue;
             }
 
+            // 选区反色：背景=fg，字符=bg（xterm 风格反选）
+            let (fg, bg) = if selected(cell.col, cell.row) {
+                (cell.bg, cell.fg)
+            } else {
+                (cell.fg, cell.bg)
+            };
+
             // 背景
-            if cell.bg != DEFAULT_BG {
-                self.fill_rect(x0, y0, cw, ch, cell.bg);
+            if bg != DEFAULT_BG {
+                self.fill_rect(x0, y0, cw, ch, bg);
             }
 
             // 字符（空格跳过）
             if cell.ch != ' ' && cell.ch != '\0' && !cell.wide {
                 if let Some(slot) = self.glyphs.get(cell.ch, cell.bold) {
-                    self.blit_glyph(&slot, x0, y0, cell.fg, ch);
+                    self.blit_glyph(&slot, x0, y0, fg, ch);
                 }
             }
         }

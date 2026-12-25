@@ -76,13 +76,30 @@ myssh-rs test@192.168.18.130 -i ~/.ssh/id_rsa
 
 ## 已知限制
 
-- **主机密钥不校验**：`ssh.rs` 的 `check_server_key` 直接返回 `true`。接 known_hosts 之前不要连不可信的主机。
+- **主机密钥 TOFU 已实现**：首次信任并记录到 `$XDG_DATA_HOME/myssh-rs/known_hosts`（Windows 是 `%APPDATA%\myssh-rs\known_hosts`），密钥变化时拒绝连接。设 `MYSSH_NO_KNOWN_HOSTS=1` 可关闭（仅开发用）。
 - **CPU 合成整帧**：1080p@60 约 120 MB/s 带宽，PCIe 无压力，但没到 alacritty 的"每字形一个 GPU quad"。真掉帧再改 GPU 管线。
-- **无选择/复制/粘贴**：xterm 有，这里还没做。
+- **复制/粘贴已实现**：鼠标拖选（反色高亮）、Ctrl+C 有选区复制（无选区发 ^C）、Ctrl+V 粘贴（bracketed paste 多行安全）、Ctrl+Shift+C/V 强制复制/只粘文字。滚动时清选区（暂不跟随内容）。
 - **无多窗格/标签页**：当前一次只连一台。
 - **无 ZMODEM**：Go 版有，这里没有。
 - **Alt 组合键**：只做了 `Ctrl+A~Z`，`Alt+` 系列没实现。
 - **中文宽字符**：alacritty 支持，但字体图集里可能取不到 CJK 字形（依赖 crossfont 的回退链）。
+
+## 复刻目标（对标 myssh-wails）
+
+myssh-rs 的界面功能要完全复刻 Go 版 `myssh-wails`。分阶段推进：
+
+| 阶段 | 功能 | 状态 |
+|---|---|---|
+| 0 | 启动不闪退（无参数连本机、无 GPU 回落软件渲染） | ✅ 已改，Windows 编译中 |
+| 1 | 复制粘贴（鼠标选区、Ctrl+C/V、Ctrl+Shift+C/V、右键即粘） | 进行中 |
+| 1b | 会话管理（新建/保存/快速连接 Alt+Q/会话列表） | 未开始 |
+| 1c | 主机密钥 TOFU（首次记录、变化警告） | 未开始 |
+| 2 | 多窗格分屏（Ctrl+Shift+D/E）+ 标签页（Ctrl+Tab）+ 命令广播 | 未开始 |
+| 3 | 传文件（Ctrl+V 上传/sz 下载）、命令片段（Ctrl+Shift+K）、查找（Ctrl+F）、会话日志（Ctrl+Shift+L）、自动重连 | 未开始 |
+| 4 | 主题/配色（Alt+T）、设置（Ctrl+,）、Alt+H 帮助、DPAPI 凭据 | 未开始 |
+
+myssh-wails 的 Alt+H 帮助（`frontend/src/components/dialogs/Help.jsx`）是功能清单的权威来源，
+已完整读入规划。
 
 ## 性能说明
 
