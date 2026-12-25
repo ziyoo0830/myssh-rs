@@ -90,16 +90,37 @@ myssh-rs 的界面功能要完全复刻 Go 版 `myssh-wails`。分阶段推进�
 
 | 阶段 | 功能 | 状态 |
 |---|---|---|
-| 0 | 启动不闪退（无参数连本机、无 GPU 回落软件渲染） | ✅ 已改，Windows 编译中 |
-| 1 | 复制粘贴（鼠标选区、Ctrl+C/V、Ctrl+Shift+C/V、右键即粘） | 进行中 |
-| 1b | 会话管理（新建/保存/快速连接 Alt+Q/会话列表） | 未开始 |
-| 1c | 主机密钥 TOFU（首次记录、变化警告） | 未开始 |
+| 0 | 启动不闪退（无参数进会话列表、无 GPU 回落软件渲染、字体族名按平台回退） | ✅ 已实测（Windows RDP + Linux Xvfb） |
+| 1 | 复制粘贴（鼠标选区、Ctrl+C/V、Ctrl+Shift+C/V、中键粘贴） | ✅ 已实现 |
+| 1b | 会话管理（会话列表、新建 Ctrl+N、快速连接 Alt+Q、Ctrl+W 回列表） | ✅ 已实现（数据层有单测，UI 有像素级验证） |
+| 1c | 主机密钥 TOFU（首次记录、变化警告） | 进行中（首次记录 + 变化拒绝已实现，缺交互确认） |
 | 2 | 多窗格分屏（Ctrl+Shift+D/E）+ 标签页（Ctrl+Tab）+ 命令广播 | 未开始 |
 | 3 | 传文件（Ctrl+V 上传/sz 下载）、命令片段（Ctrl+Shift+K）、查找（Ctrl+F）、会话日志（Ctrl+Shift+L）、自动重连 | 未开始 |
 | 4 | 主题/配色（Alt+T）、设置（Ctrl+,）、Alt+H 帮助、DPAPI 凭据 | 未开始 |
 
 myssh-wails 的 Alt+H 帮助（`frontend/src/components/dialogs/Help.jsx`）是功能清单的权威来源，
 已完整读入规划。
+
+## 会话管理
+
+不带参数启动进会话列表；带 `user@host` 参数则直连（与旧行为一致）。
+
+| 按键 | 作用 |
+|---|---|
+| ↑ / ↓ | 在列表里选择 |
+| Enter | 连接选中会话 |
+| Ctrl+N | 新建会话（输入 `user@host[:port]`，保存后连接） |
+| Alt+Q | 快速连接（同样格式，只连不存） |
+| Ctrl+W | 关闭当前会话，回列表 |
+| Esc | 列表页退出程序 |
+
+会话文件：`%APPDATA%\myssh-rs\sessions.json`（Windows）/ `~/.local/share/myssh-rs/sessions.json`（Linux）。
+字段名与 Go 版 myssh-wails 一致，两边文件可以互相读；未知字段（folderId / term / fontSize / logging）读时忽略、
+写时丢弃，`folders` 原样保留。
+
+**已知限制**：密码以明文存在 sessions.json 里（Go 版在 Windows 上用 DPAPI 加密，Rust 侧未做）。
+新建会话只填了主机/端口/用户，认证方式默认 password 且密码为空 —— 连接时会提示密码认证失败，
+需要在文件里补 `auth.password` 或 `auth.keyPath`（阶段 4 会补上表单）。
 
 ## 性能说明
 
